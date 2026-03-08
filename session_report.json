@@ -1,55 +1,17 @@
 {
-  "session_start": "2026-03-08 23:58:26",
-  "session_end": "2026-03-09 00:05:04",
-  "duration": "0:06:38",
-  "total_scans": 124,
-  "unique_alerts": 4,
+  "session_start": "2026-03-09 00:33:53",
+  "session_end": "2026-03-09 00:39:58",
+  "duration": "0:06:04",
+  "total_scans": 114,
+  "unique_alerts": 2,
   "suppressed": 1,
   "threat_breakdown": {
-    "PRIVILEGE ESCALATION": 4
+    "SENSITIVE FILE RECONNAISSANCE": 2
   },
-  "highest_confidence": 0.9893042507305674,
+  "highest_confidence": 0.9892162198031329,
   "alerts": [
     {
-      "time": "2026-03-08 23:59:07",
-      "confidence": 0.9893042507305674,
-      "features": {
-        "open_count": 0,
-        "read_count": 0,
-        "write_count": 0,
-        "exec_count": 0,
-        "privilege_used": 0,
-        "delete_count": 33,
-        "chmod_count": 0,
-        "sensitive_hits": 687,
-        "sudoers_hits": 125,
-        "log_hits": 0,
-        "bulk_operation": 0
-      },
-      "threat": "PRIVILEGE ESCALATION",
-      "severity": "CRITICAL"
-    },
-    {
-      "time": "2026-03-09 00:00:48",
-      "confidence": 0.9892162198031329,
-      "features": {
-        "open_count": 1,
-        "read_count": 0,
-        "write_count": 0,
-        "exec_count": 0,
-        "privilege_used": 0,
-        "delete_count": 105,
-        "chmod_count": 0,
-        "sensitive_hits": 85,
-        "sudoers_hits": 15,
-        "log_hits": 0,
-        "bulk_operation": 0
-      },
-      "threat": "PRIVILEGE ESCALATION",
-      "severity": "CRITICAL"
-    },
-    {
-      "time": "2026-03-09 00:02:17",
+      "time": "2026-03-09 00:36:07",
       "confidence": 0.9892162198031329,
       "features": {
         "open_count": 0,
@@ -57,34 +19,34 @@
         "write_count": 0,
         "exec_count": 0,
         "privilege_used": 0,
-        "delete_count": 149,
+        "delete_count": 104,
         "chmod_count": 0,
-        "sensitive_hits": 85,
-        "sudoers_hits": 15,
+        "sensitive_hits": 3,
+        "sudoers_hits": 0,
         "log_hits": 0,
         "bulk_operation": 0
       },
-      "threat": "PRIVILEGE ESCALATION",
+      "threat": "SENSITIVE FILE RECONNAISSANCE",
       "severity": "CRITICAL"
     },
     {
-      "time": "2026-03-09 00:04:21",
-      "confidence": 0.7832121283484668,
+      "time": "2026-03-09 00:36:40",
+      "confidence": 0.9803924469963746,
       "features": {
         "open_count": 0,
         "read_count": 0,
         "write_count": 0,
         "exec_count": 0,
         "privilege_used": 0,
-        "delete_count": 14,
+        "delete_count": 20,
         "chmod_count": 0,
-        "sensitive_hits": 85,
-        "sudoers_hits": 15,
+        "sensitive_hits": 3,
+        "sudoers_hits": 0,
         "log_hits": 0,
         "bulk_operation": 0
       },
-      "threat": "PRIVILEGE ESCALATION",
-      "severity": "MEDIUM"
+      "threat": "SENSITIVE FILE RECONNAISSANCE",
+      "severity": "HIGH"
     }
   ]
 }

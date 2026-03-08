@@ -277,14 +277,16 @@ def get_recent_audit_logs():
 
 def extract_audit_features(log_data):
     """
-    Parse auditd entries. Key findings from live system debug:
-      - File-watch (-w) rules fire syscall=257 (openat), NOT unlink/chmod.
-      - syscall=87/263/84 are unlink/unlinkat/rmdir (deletes).
-      - syscall=90/91/268 are chmod/fchmod/fchmodat.
-      - 'sudo' reads /etc/sudoers on EVERY invocation of log_parser.py — exclude.
-      - Chrome/Firefox generate hundreds of unlink events in /dev/shm, /snap/, ~/.
-        Only count deletes under /tmp/ (where simulated attacks stage files).
-      - cron reads /etc/passwd with auid=4294967295 — filtered by auid check.
+    Parse auditd entries — v7, exe-based filtering.
+
+    Root cause of all noise: Firefox/Antigravity delete anonymous fd-backed
+    files with no PATH record, so path-prefix filters never see a path to
+    reject. The exe field is the only reliable discriminator.
+
+    syscall mapping:
+      257 = openat  (what -w file-watch rules fire on sensitive files)
+       87 = unlink, 263 = unlinkat, 84 = rmdir
+       90 = chmod,  91  = fchmod,  268 = fchmodat
     """
     feats = {
         "delete_count":   0,
@@ -296,13 +298,30 @@ def extract_audit_features(log_data):
     OWN_PID  = str(os.getpid())
     OWN_PPID = str(os.getppid())
 
-    # Paths that generate high-volume benign deletions — ignore
-    DELETE_NOISE = ("/dev/shm/", "/snap/", "/home/", "/run/", "/var/tmp/",
-                    "/tmp/.org", "/tmp/.com")
+    # Only count deletes from these exes — browser/desktop use anonymous fds,
+    # no PATH record, so path filters never fire. Allowlist by exe instead.
+    DELETE_EXE_ALLOW = {
+        "/usr/bin/rm", "/bin/rm",
+        "/usr/bin/bash", "/bin/bash",
+        "/usr/bin/sh", "/bin/sh",
+        "/usr/bin/python3", "/usr/bin/python",
+        "/usr/bin/perl", "/usr/bin/awk",
+        "/usr/bin/find", "/bin/find",
+        "/usr/bin/dd", "/bin/dd",
+        "/usr/bin/tar", "/bin/tar",
+    }
 
-    # comms that legitimately read sensitive files as part of system operation
-    SYSTEM_COMMS = {"sudo", "cron", "polkitd", "gdm-session-wor",
-                    "dconf-service", "tracker-miner-f", "sssd_be"}
+    # These exes legitimately open sensitive files as system operation.
+    # sudo reads /etc/sudoers on every log_parser.py invocation — must exclude.
+    SENSITIVE_EXE_BLOCK = {
+        "/usr/bin/sudo",
+        "/usr/sbin/cron",
+        "/usr/lib/polkit-1/polkitd",
+        "/usr/libexec/gdm-session-worker",
+        "/usr/lib/tracker-miner-fs-3",
+        "/usr/bin/dconf",
+        "/usr/sbin/sssd",
+    }
 
     for entry in log_data.split("----"):
         if not entry.strip():
@@ -310,10 +329,9 @@ def extract_audit_features(log_data):
         if f"pid={OWN_PID} " in entry or f"pid={OWN_PPID} " in entry:
             continue
 
-        # Parse full entry before applying any filters
-        entry_auid = None
-        entry_sc   = None
-        entry_comm = None
+        entry_auid  = None
+        entry_sc    = None
+        entry_exe   = None
         entry_paths = []
 
         for line in entry.split("\n"):
@@ -321,24 +339,19 @@ def extract_audit_features(log_data):
                 for part in line.split():
                     if part.startswith("syscall="): entry_sc   = part.split("=")[1]
                     if part.startswith("auid="):    entry_auid = part.split("=")[1]
-                    if part.startswith("comm="):    entry_comm = part.split("=",1)[1].strip('"')
+                    if part.startswith("exe="):     entry_exe  = part.split("=",1)[1].strip('"')
             elif "type=PATH" in line and "name=" in line:
                 for part in line.split():
                     if part.startswith("name="):
                         entry_paths.append(part.split("=",1)[1].strip('"'))
 
-        # Gate everything on login user only
         if entry_auid != TARGET_UID_STR:
             continue
-
-        # Skip HIDS-only file touches
         if entry_paths and all(os.path.basename(p) in HIDS_FILES for p in entry_paths):
             continue
 
-        # syscall=257 openat — this is what -w file-watch rules emit
-        if entry_sc == "257":
-            # Skip system processes that legitimately read these files
-            if entry_comm in SYSTEM_COMMS:
+        if entry_sc == "257":                          # openat: file-watch hit
+            if entry_exe in SENSITIVE_EXE_BLOCK:
                 continue
             for path in entry_paths:
                 for watched in ALL_WATCHED:
@@ -350,15 +363,11 @@ def extract_audit_features(log_data):
                             feats["log_hits"] += 1
                         break
 
-        # syscall=87/263/84 unlink/unlinkat/rmdir — only count /tmp/ deletes
-        elif entry_sc in ("87", "263", "84"):
-            for path in entry_paths:
-                if not any(path.startswith(n) for n in DELETE_NOISE):
-                    feats["delete_count"] += 1
-                    break   # one delete per entry
+        elif entry_sc in ("87", "263", "84"):          # unlink/unlinkat/rmdir
+            if entry_exe in DELETE_EXE_ALLOW:
+                feats["delete_count"] += 1
 
-        # syscall=90/91/268 chmod/fchmod/fchmodat
-        elif entry_sc in ("90", "91", "268"):
+        elif entry_sc in ("90", "91", "268"):          # chmod/fchmod/fchmodat
             feats["chmod_count"] += 1
 
     return feats
