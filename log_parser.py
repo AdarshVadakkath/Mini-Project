@@ -276,6 +276,16 @@ def get_recent_audit_logs():
     return result.stdout
 
 def extract_audit_features(log_data):
+    """
+    Parse auditd entries. Key findings from live system debug:
+      - File-watch (-w) rules fire syscall=257 (openat), NOT unlink/chmod.
+      - syscall=87/263/84 are unlink/unlinkat/rmdir (deletes).
+      - syscall=90/91/268 are chmod/fchmod/fchmodat.
+      - 'sudo' reads /etc/sudoers on EVERY invocation of log_parser.py — exclude.
+      - Chrome/Firefox generate hundreds of unlink events in /dev/shm, /snap/, ~/.
+        Only count deletes under /tmp/ (where simulated attacks stage files).
+      - cron reads /etc/passwd with auid=4294967295 — filtered by auid check.
+    """
     feats = {
         "delete_count":   0,
         "chmod_count":    0,
@@ -286,25 +296,24 @@ def extract_audit_features(log_data):
     OWN_PID  = str(os.getpid())
     OWN_PPID = str(os.getppid())
 
+    # Paths that generate high-volume benign deletions — ignore
+    DELETE_NOISE = ("/dev/shm/", "/snap/", "/home/", "/run/", "/var/tmp/",
+                    "/tmp/.org", "/tmp/.com")
+
+    # comms that legitimately read sensitive files as part of system operation
+    SYSTEM_COMMS = {"sudo", "cron", "polkitd", "gdm-session-wor",
+                    "dconf-service", "tracker-miner-f", "sssd_be"}
+
     for entry in log_data.split("----"):
         if not entry.strip():
             continue
-        # Skip HIDS own process events
         if f"pid={OWN_PID} " in entry or f"pid={OWN_PPID} " in entry:
             continue
-        # Skip entries that only touch HIDS internal files
-        entry_paths = [
-            p.split("=",1)[1].strip('"')
-            for line in entry.split("\n")
-            if "type=PATH" in line and "name=" in line
-            for p in line.split() if p.startswith("name=")
-        ]
-        if entry_paths and all(os.path.basename(p) in HIDS_FILES for p in entry_paths):
-            continue
 
-        # --- Parse full entry first, then apply auid filter to everything ---
+        # Parse full entry before applying any filters
         entry_auid = None
         entry_sc   = None
+        entry_comm = None
         entry_paths = []
 
         for line in entry.split("\n"):
@@ -312,29 +321,46 @@ def extract_audit_features(log_data):
                 for part in line.split():
                     if part.startswith("syscall="): entry_sc   = part.split("=")[1]
                     if part.startswith("auid="):    entry_auid = part.split("=")[1]
+                    if part.startswith("comm="):    entry_comm = part.split("=",1)[1].strip('"')
             elif "type=PATH" in line and "name=" in line:
                 for part in line.split():
                     if part.startswith("name="):
                         entry_paths.append(part.split("=",1)[1].strip('"'))
 
-        # Only count events from the actual login user — gates ALL features
+        # Gate everything on login user only
         if entry_auid != TARGET_UID_STR:
             continue
 
-        if entry_sc in ("87","263","84"):   # unlink, unlinkat, rmdir
-            feats["delete_count"] += 1
-        if entry_sc in ("90","91","268"):   # chmod, fchmod, fchmodat
-            feats["chmod_count"]  += 1
+        # Skip HIDS-only file touches
+        if entry_paths and all(os.path.basename(p) in HIDS_FILES for p in entry_paths):
+            continue
 
-        for path in entry_paths:
-            for watched in ALL_WATCHED:
-                if path.startswith(watched):
-                    feats["sensitive_hits"] += 1
-                    if any(path.startswith(s) for s in SUDOERS_PATHS):
-                        feats["sudoers_hits"] += 1
-                    if any(path.startswith(l) for l in LOG_PATHS):
-                        feats["log_hits"] += 1
-                    break   # count each path once per entry
+        # syscall=257 openat — this is what -w file-watch rules emit
+        if entry_sc == "257":
+            # Skip system processes that legitimately read these files
+            if entry_comm in SYSTEM_COMMS:
+                continue
+            for path in entry_paths:
+                for watched in ALL_WATCHED:
+                    if path.startswith(watched):
+                        feats["sensitive_hits"] += 1
+                        if any(path.startswith(s) for s in SUDOERS_PATHS):
+                            feats["sudoers_hits"] += 1
+                        if any(path.startswith(l) for l in LOG_PATHS):
+                            feats["log_hits"] += 1
+                        break
+
+        # syscall=87/263/84 unlink/unlinkat/rmdir — only count /tmp/ deletes
+        elif entry_sc in ("87", "263", "84"):
+            for path in entry_paths:
+                if not any(path.startswith(n) for n in DELETE_NOISE):
+                    feats["delete_count"] += 1
+                    break   # one delete per entry
+
+        # syscall=90/91/268 chmod/fchmod/fchmodat
+        elif entry_sc in ("90", "91", "268"):
+            feats["chmod_count"] += 1
+
     return feats
 
 # ─────────────────────────────────────────────
