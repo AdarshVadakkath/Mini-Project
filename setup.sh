@@ -1,107 +1,87 @@
 #!/bin/bash
 # ─────────────────────────────────────────────────────────
-# HIDS Setup Script
-# Run once on your Linux VM before starting the system
+# HIDS Setup Script — v6 (/proc-based, minimal auditd rules)
 # Usage: sudo bash setup.sh
+#
+# Strategy: auditd only for sensitive file-watches + deletes/chmod.
+# write/exec/read counts come from /proc sampling in log_parser.py.
 # ─────────────────────────────────────────────────────────
 
-GREEN="\033[92m"
-YELLOW="\033[93m"
-RED="\033[91m"
-RESET="\033[0m"
-BOLD="\033[1m"
+GREEN="\033[92m"; YELLOW="\033[93m"; RED="\033[91m"
+DIM="\033[2m"; RESET="\033[0m"; BOLD="\033[1m"
 
-echo -e "\n${GREEN}${BOLD}HIDS — Setup Script${RESET}"
-echo -e "${GREEN}─────────────────────────────────────────${RESET}\n"
+echo -e "\n${GREEN}${BOLD}HIDS — Setup Script v6${RESET}\n"
 
-# 1. Install auditd
-echo -e "${YELLOW}[1/4] Installing auditd...${RESET}"
+echo -e "${YELLOW}[1/5] Installing auditd...${RESET}"
 apt-get install -y auditd audispd-plugins python3-pip 2>/dev/null
-systemctl enable auditd
-systemctl start auditd
-echo -e "${GREEN}  ✔ auditd installed and running${RESET}\n"
+systemctl enable auditd && systemctl start auditd
+echo -e "${GREEN}  ✔ auditd running${RESET}\n"
 
-# 2. Install Python dependencies
-echo -e "${YELLOW}[2/4] Installing Python packages...${RESET}"
+echo -e "${YELLOW}[2/5] Installing Python packages...${RESET}"
 pip3 install pandas numpy scikit-learn joblib pyfiglet --break-system-packages 2>/dev/null || \
 pip3 install pandas numpy scikit-learn joblib pyfiglet
 echo -e "${GREEN}  ✔ Python packages installed${RESET}\n"
 
-# 3. Set auditd rules — only truly sensitive files, no noisy ones
-echo -e "${YELLOW}[3/4] Configuring audit rules...${RESET}"
-
+echo -e "${YELLOW}[3/5] Configuring audit rules...${RESET}"
 auditctl -D 2>/dev/null
 
-# Exclusion: never audit our own HIDS python process
-auditctl -a never,exit -F exe=/usr/bin/python3.12 -k hids_monitor
-auditctl -a never,exit -F exe=/usr/bin/python3    -k hids_monitor
+# ── FILE WATCHES — sensitive paths only (low noise, high signal) ──────
+auditctl -w /etc/shadow       -p rwa -k hids_monitor
+auditctl -w /etc/sudoers      -p rwa -k hids_monitor
+auditctl -w /etc/sudoers.d    -p rwa -k hids_monitor
+auditctl -w /etc/crontab      -p rwa -k hids_monitor
+auditctl -w /etc/cron.d       -p rwa -k hids_monitor
+auditctl -w /etc/passwd       -p rwa -k hids_monitor
+auditctl -w /etc/group        -p rwa -k hids_monitor
+auditctl -w /var/log/auth.log -p rwa -k hids_monitor
+auditctl -w /var/log/syslog   -p rwa -k hids_monitor
 
-# ONLY watch files that are NEVER touched during normal desktop use:
-# /etc/shadow  — only read by su/sudo/pam, never by background daemons
-# /etc/sudoers — only read during sudo attempts
-# /etc/crontab — only read by cron daemon
-# NOT /etc/passwd — read constantly by GNOME/desktop for user lookups
-# NOT /etc/hosts  — read constantly by network daemons for DNS
-auditctl -w /etc/shadow      -p rwa -k hids_monitor
-auditctl -w /etc/sudoers     -p rwa -k hids_monitor
-auditctl -w /etc/sudoers.d   -p rwa -k hids_monitor
-auditctl -w /etc/crontab     -p rwa -k hids_monitor
-auditctl -w /etc/cron.d      -p rwa -k hids_monitor
+# ── DELETIONS — low volume, targeted (attacker covering tracks) ───────
+auditctl -a always,exit -F arch=b64 -S unlink -S unlinkat -S rmdir \
+    '-F' 'auid!=-1' -k hids_monitor
 
-# Privilege escalation: real user running as root (not system daemons)
-auditctl -a always,exit -F arch=b64 -S execve \
-    -F euid=0 -F auid!=4294967295 \
-    -F exe!=/usr/bin/python3.12 \
-    -k hids_monitor
+# ── CHMOD — low volume, targeted ──────────────────────────────────────
+auditctl -a always,exit -F arch=b64 -S chmod -S fchmod -S fchmodat \
+    '-F' 'auid!=-1' -k hids_monitor
 
-# File deletions — attacker covering tracks
-auditctl -a always,exit -F arch=b64 -S unlink,unlinkat -k hids_monitor
-
-# Chmod on sensitive directories
-auditctl -a always,exit -F arch=b64 -S chmod,fchmodat \
-    -F path=/etc -k hids_monitor
+# NOTE: write, execve, read — NOT in auditd rules.
+# These are now collected via /proc sampling in log_parser.py.
 
 mkdir -p /etc/audit/rules.d
 auditctl -l > /etc/audit/rules.d/hids.rules
-echo -e "${GREEN}  ✔ Audit rules configured (shadow/sudoers/crontab only)${RESET}\n"
 
-# 4. Sudoers rule — allows ausearch to run without password prompt
-# This fixes the "Waiting for audit events" issue when monitor.py
-# calls log_parser.py via subprocess (which has no sudo context)
-echo -e "${YELLOW}[4/5] Configuring passwordless ausearch for current user...${RESET}"
+RULE_COUNT=$(auditctl -l | grep -c hids_monitor)
+echo -e "${GREEN}  ✔ ${RULE_COUNT} rules active (intentionally minimal)${RESET}"
+echo -e "  Active rules:"
+auditctl -l | grep hids_monitor | sed 's/^/    /'
+echo ""
+
+echo -e "${YELLOW}[4/5] Configuring passwordless ausearch...${RESET}"
 CURRENT_USER=$(logname 2>/dev/null || echo $SUDO_USER)
 if [ -n "$CURRENT_USER" ]; then
-    SUDOERS_LINE="$CURRENT_USER ALL=(ALL) NOPASSWD: /usr/sbin/ausearch"
-    SUDOERS_FILE="/etc/sudoers.d/hids_ausearch"
-    echo "$SUDOERS_LINE" > "$SUDOERS_FILE"
-    chmod 440 "$SUDOERS_FILE"
-    echo -e "${GREEN}  ✔ Sudoers rule added for: $CURRENT_USER${RESET}"
-    echo -e "${DIM}  File: $SUDOERS_FILE${RESET}\n"
-else
-    echo -e "${YELLOW}  ⚠ Could not detect user — run monitor.py with sudo manually${RESET}\n"
+    echo "$CURRENT_USER ALL=(ALL) NOPASSWD: /usr/sbin/ausearch" \
+        > /etc/sudoers.d/hids_ausearch
+    chmod 440 /etc/sudoers.d/hids_ausearch
+    echo -e "${GREEN}  ✔ Added for: $CURRENT_USER${RESET}\n"
 fi
 
-# 5. Verify
-echo -e "${YELLOW}[5/5] Verifying setup...${RESET}"
-systemctl is-active auditd && echo -e "${GREEN}  ✔ auditd is running${RESET}" || echo -e "${RED}  ✗ auditd not running${RESET}"
+echo -e "${YELLOW}[5/5] Smoke test...${RESET}"
+systemctl is-active auditd \
+    && echo -e "${GREEN}  ✔ auditd running${RESET}" \
+    || echo -e "${RED}  ✗ auditd not running${RESET}"
 
-echo -e "  Active audit rules:"
-auditctl -l | grep hids_monitor | head -5
-
-# Quick smoke test — trigger a syscall and check it gets logged
+# Trigger a sensitive file read — should be captured
 cat /etc/passwd > /dev/null
 sleep 1
 TEST=$(ausearch -k hids_monitor -ts recent 2>/dev/null | wc -l)
-if [ "$TEST" -gt "0" ]; then
-    echo -e "${GREEN}  ✔ Audit logging verified ($TEST log lines captured)${RESET}"
-else
-    echo -e "${YELLOW}  ⚠ No audit events yet — try running a command and check again${RESET}"
-fi
+echo -e "  Audit lines from /etc/passwd read: ${TEST}"
+[ "$TEST" -gt 0 ] \
+    && echo -e "${GREEN}  ✔ File-watch logging verified${RESET}\n" \
+    || echo -e "${RED}  ✗ No events captured${RESET}\n"
 
-echo -e "\n${GREEN}${BOLD}Setup complete!${RESET}"
-echo -e "\nNext steps:"
-echo -e "  1. cd machine-learning"
-echo -e "  2. python3 generate_dataset.py      # generate hybrid dataset"
-echo -e "  3. python3 train.py                 # train models"
-echo -e "  4. python3 monitor.py               # start HIDS — Terminal 1 (no sudo needed now)"
-echo -e "  5. python3 simulate_attacks.py all  # run attacks — Terminal 2\n"
+echo -e "${GREEN}${BOLD}Setup complete!${RESET}"
+echo -e "\n${DIM}Next steps:"
+echo -e "  1. python3 generate_dataset.py   (regenerate with /proc-realistic features)"
+echo -e "  2. python3 train.py              (retrain model)"
+echo -e "  3. python3 monitor.py            (Terminal 1 — should show SECURE at idle)"
+echo -e "  4. python3 simulate_attacks.py all (Terminal 2)${RESET}\n"
