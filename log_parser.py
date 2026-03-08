@@ -55,6 +55,26 @@ SUDOERS_PATHS = {"/etc/sudoers", "/etc/sudoers.d"}
 LOG_PATHS     = {"/var/log/auth.log", "/var/log/syslog"}
 ALL_WATCHED   = SENSITIVE_PATHS | LOG_PATHS | {"/etc/passwd", "/etc/group"}
 
+# Executables that generate chmod noise at idle — block from chmod_count
+CHMOD_EXE_BLOCK = {
+    "/usr/bin/gnome-shell", "/usr/share/antigravity/antigravity",
+    "/usr/bin/apt-get", "/usr/bin/apt", "/usr/libexec/dconf-service",
+    "/snap/firefox/7766/usr/lib/firefox/firefox",
+    # block any firefox snap variant
+}
+
+# Executables that legitimately read sensitive files — block from sensitive_hits
+SENSITIVE_EXE_BLOCK = {
+    "/usr/bin/sudo", "/usr/sbin/cron", "/usr/lib/polkit-1/polkitd",
+    "/usr/libexec/gdm-session-worker", "/usr/lib/tracker-miner-fs-3",
+    "/usr/bin/dconf", "/usr/sbin/sssd",
+    # our own HIDS tools
+    "/usr/bin/python3.12", "/usr/bin/python3",
+    "/usr/sbin/ausearch", "/usr/bin/ausearch",
+    # GNOME background indexers
+    "/usr/libexec/tracker-miner-fs-3", "/usr/libexec/tracker-extract-3",
+}
+
 SUSPICIOUS_CMDS = {
     "find","cat","grep","awk","perl","python3","python","bash","sh",
     "curl","wget","nc","ncat","netcat","tar","cp","dd","base64",
@@ -276,18 +296,6 @@ def get_recent_audit_logs():
     return result.stdout
 
 def extract_audit_features(log_data):
-    """
-    Parse auditd entries — v7, exe-based filtering.
-
-    Root cause of all noise: Firefox/Antigravity delete anonymous fd-backed
-    files with no PATH record, so path-prefix filters never see a path to
-    reject. The exe field is the only reliable discriminator.
-
-    syscall mapping:
-      257 = openat  (what -w file-watch rules fire on sensitive files)
-       87 = unlink, 263 = unlinkat, 84 = rmdir
-       90 = chmod,  91  = fchmod,  268 = fchmodat
-    """
     feats = {
         "delete_count":   0,
         "chmod_count":    0,
@@ -298,78 +306,71 @@ def extract_audit_features(log_data):
     OWN_PID  = str(os.getpid())
     OWN_PPID = str(os.getppid())
 
-    # Only count deletes from these exes — browser/desktop use anonymous fds,
-    # no PATH record, so path filters never fire. Allowlist by exe instead.
-    DELETE_EXE_ALLOW = {
-        "/usr/bin/rm", "/bin/rm",
-        "/usr/bin/bash", "/bin/bash",
-        "/usr/bin/sh", "/bin/sh",
-        "/usr/bin/python3", "/usr/bin/python",
-        "/usr/bin/perl", "/usr/bin/awk",
-        "/usr/bin/find", "/bin/find",
-        "/usr/bin/dd", "/bin/dd",
-        "/usr/bin/tar", "/bin/tar",
-    }
-
-    # These exes legitimately open sensitive files as system operation.
-    # sudo reads /etc/sudoers on every log_parser.py invocation — must exclude.
-    SENSITIVE_EXE_BLOCK = {
-        "/usr/bin/sudo",
-        "/usr/sbin/cron",
-        "/usr/lib/polkit-1/polkitd",
-        "/usr/libexec/gdm-session-worker",
-        "/usr/lib/tracker-miner-fs-3",
-        "/usr/bin/dconf",
-        "/usr/sbin/sssd",
-    }
-
     for entry in log_data.split("----"):
         if not entry.strip():
             continue
+        # Skip HIDS own process events
         if f"pid={OWN_PID} " in entry or f"pid={OWN_PPID} " in entry:
             continue
+        # Skip entries that only touch HIDS internal files
+        entry_paths = [
+            p.split("=",1)[1].strip('"')
+            for line in entry.split("\n")
+            if "type=PATH" in line and "name=" in line
+            for p in line.split() if p.startswith("name=")
+        ]
+        if entry_paths and all(os.path.basename(p) in HIDS_FILES for p in entry_paths):
+            continue
 
-        entry_auid  = None
-        entry_sc    = None
-        entry_exe   = None
-        entry_paths = []
+        auid_in_entry = None
+        sc_in_entry   = None
+        exe_in_entry  = None
 
         for line in entry.split("\n"):
             if "type=SYSCALL" in line:
                 for part in line.split():
-                    if part.startswith("syscall="): entry_sc   = part.split("=")[1]
-                    if part.startswith("auid="):    entry_auid = part.split("=")[1]
-                    if part.startswith("exe="):     entry_exe  = part.split("=",1)[1].strip('"')
+                    if part.startswith("syscall="): sc_in_entry   = part.split("=")[1]
+                    if part.startswith("auid="):    auid_in_entry = part.split("=")[1]
+                    if part.startswith("exe="):     exe_in_entry  = part.split("=",1)[1].strip('"')
+
+                # Only count events from the actual login user
+                if auid_in_entry != TARGET_UID_STR:
+                    continue
+
+                if sc_in_entry in ("87","263","84"):   # unlink, unlinkat, rmdir
+                    feats["delete_count"] += 1
+
+                if sc_in_entry in ("90","91","268"):   # chmod, fchmod, fchmodat
+                    # Block known desktop/system noise sources
+                    if exe_in_entry and exe_in_entry in CHMOD_EXE_BLOCK:
+                        pass  # skip
+                    elif exe_in_entry and "firefox" in exe_in_entry:
+                        pass  # skip all firefox variants
+                    else:
+                        feats["chmod_count"] += 1
+
             elif "type=PATH" in line and "name=" in line:
+                # For sensitive_hits: skip if exe is in the block list
+                if exe_in_entry and (
+                    exe_in_entry in SENSITIVE_EXE_BLOCK
+                    or "tracker" in exe_in_entry
+                    or "python3" in exe_in_entry
+                    or "ausearch" in exe_in_entry
+                ):
+                    continue
+
                 for part in line.split():
                     if part.startswith("name="):
-                        entry_paths.append(part.split("=",1)[1].strip('"'))
-
-        if entry_auid != TARGET_UID_STR:
-            continue
-        if entry_paths and all(os.path.basename(p) in HIDS_FILES for p in entry_paths):
-            continue
-
-        if entry_sc == "257":                          # openat: file-watch hit
-            if entry_exe in SENSITIVE_EXE_BLOCK:
-                continue
-            for path in entry_paths:
-                for watched in ALL_WATCHED:
-                    if path.startswith(watched):
-                        feats["sensitive_hits"] += 1
-                        if any(path.startswith(s) for s in SUDOERS_PATHS):
-                            feats["sudoers_hits"] += 1
-                        if any(path.startswith(l) for l in LOG_PATHS):
-                            feats["log_hits"] += 1
-                        break
-
-        elif entry_sc in ("87", "263", "84"):          # unlink/unlinkat/rmdir
-            if entry_exe in DELETE_EXE_ALLOW:
-                feats["delete_count"] += 1
-
-        elif entry_sc in ("90", "91", "268"):          # chmod/fchmod/fchmodat
-            feats["chmod_count"] += 1
-
+                        path = part.split("=",1)[1].strip('"')
+                        # Check all watched path prefixes
+                        for watched in ALL_WATCHED:
+                            if path.startswith(watched):
+                                feats["sensitive_hits"] += 1
+                                if any(path.startswith(s) for s in SUDOERS_PATHS):
+                                    feats["sudoers_hits"] += 1
+                                if any(path.startswith(l) for l in LOG_PATHS):
+                                    feats["log_hits"] += 1
+                                break   # count each path once per entry
     return feats
 
 # ─────────────────────────────────────────────
